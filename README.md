@@ -10,15 +10,16 @@ A calm Alt+Tab for Windows. It shows one icon per app, always in the same order,
 
 ## Install
 
-You need Windows 11, [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+You need Windows 11.
 
-```powershell
-cargo build --release
-```
+1. Download [bettertab.exe](https://github.com/thugpint/BetterTab/releases/latest/download/bettertab.exe) from the latest release.
+2. Move it to a folder where it can stay.
+3. Run it. An icon appears in the tray, and Alt+Tab opens BetterTab.
+4. To start it when you sign in, right-click the tray icon and choose **Start with Windows**.
 
-Copy `target\release\bettertab.exe` to a folder where it can stay, then run it. To start it when you sign in, right-click the tray icon and choose **Start with Windows**.
+The `.exe` is not code-signed, so Windows may warn about an unknown publisher the first time you run it. To continue, choose **More info**, then **Run anyway**. GitHub builds each release from the code in this repository, and the [release page](https://github.com/thugpint/BetterTab/releases/latest) lists the file's SHA-256 checksum. If you would rather not trust a download, build it yourself.
 
-To remove it, turn off **Start with Windows**, choose **Quit BetterTab**, then delete the `.exe` and the folder `%APPDATA%\BetterTab`.
+To remove BetterTab, turn off **Start with Windows**, choose **Quit BetterTab**, then delete the `.exe` and the folder `%APPDATA%\BetterTab`.
 
 ## Keys
 
@@ -65,6 +66,16 @@ BetterTab makes no network connections. It writes `settings.ini` and `order.txt`
 ## Resource use
 
 Measured on one Windows 11 PC with 9 apps open: no measurable CPU use while idle, about 9 MB of private memory, and about 5 ms of CPU time for each Tab press. The `.exe` is under 300 KB.
+
+## Build from source
+
+You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+
+```powershell
+cargo build --release
+```
+
+The program is `target\release\bettertab.exe`.
 
 ## License
 

@@ -1,0 +1,69 @@
+# BetterTab
+
+A calm Alt+Tab for Windows. It shows one icon per app, always in the same order, with no thumbnails.
+
+- Icons keep their order. You learn where an app is and stop searching for it.
+- An app with several windows shows a count, and a list opens under it.
+- A quick tap of Alt+Tab returns to the last window without drawing anything.
+
+## Install
+
+You need Windows 11, [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
+
+```powershell
+cargo build --release
+```
+
+Copy `target\release\bettertab.exe` to a folder where it can stay, then run it. To start it when you sign in, right-click the tray icon and choose **Start with Windows**.
+
+To remove it, turn off **Start with Windows**, choose **Quit BetterTab**, then delete the `.exe` and the folder `%APPDATA%\BetterTab`.
+
+## Keys
+
+Hold Alt, then:
+
+| Key | What it does |
+|---|---|
+| Tab, Shift+Tab | Next or previous window, going through every window of an app |
+| Right, Left | Next or previous app |
+| Down, Up | Next or previous window of the same app |
+| Delete | Close the highlighted window |
+| Esc | Go back to where you were |
+| Release Alt | Switch |
+
+You can also point at an icon or a window in the list and click it.
+
+## Settings
+
+Right-click the tray icon and choose **Edit settings**. Changes apply the next time you press Alt+Tab.
+
+```ini
+# Leave an app out of the switcher
+hide = Razer Synapse
+
+# Show a different name under an icon
+name = WindowsTerminal.exe > Terminal
+```
+
+`order.txt`, in the same folder, holds the icon order. Move a line to move an icon.
+
+## What it can see
+
+BetterTab uses a Windows keyboard hook, because Windows reserves Alt+Tab and offers no other way to replace it. Windows calls the hook for every key press. The hook acts on Tab while Alt is down, and on Esc while the switcher is open. It passes every other key on and stores none of them. When it takes Tab it also sends one unassigned key code, so that the app you are leaving does not open its menu bar. The code is `on_key` in [src/main.rs](src/main.rs).
+
+BetterTab makes no network connections. It writes `settings.ini` and `order.txt` in `%APPDATA%\BetterTab`, and one registry value if you turn on **Start with Windows**.
+
+## Limits
+
+- While a window running as administrator has focus, you get the normal Windows switcher. Run BetterTab as administrator to change that.
+- It cannot appear over a game in exclusive fullscreen. Use borderless mode.
+- It lists windows on the current virtual desktop only.
+- Web apps installed from a browser are grouped with that browser.
+
+## Resource use
+
+Measured on one Windows 11 PC with 9 apps open: no measurable CPU use while idle, about 9 MB of private memory, and about 5 ms of CPU time for each Tab press. The `.exe` is under 300 KB.
+
+## License
+
+[MIT](LICENSE)

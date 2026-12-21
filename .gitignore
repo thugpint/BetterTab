@@ -1,0 +1,7 @@
+/target
+.env*
+*.log
+*.pdb
+.vscode/
+.idea/
+.claude/

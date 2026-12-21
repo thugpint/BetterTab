@@ -2,6 +2,8 @@
 
 A calm Alt+Tab for Windows. It shows one icon per app, always in the same order, with no thumbnails.
 
+![BetterTab showing a row of eight app icons, with a list of four open folders under File Explorer](assets/screenshot.png)
+
 - Icons keep their order. You learn where an app is and stop searching for it.
 - An app with several windows shows a count, and a list opens under it.
 - A quick tap of Alt+Tab returns to the last window without drawing anything.

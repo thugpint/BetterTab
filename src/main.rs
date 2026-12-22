@@ -43,6 +43,8 @@ const TIMER: usize = 1;
 const TICK_MS: u32 = 70;
 /// How far the mouse has to move before it takes over the highlight.
 const MOUSE_WAKE_PX: i32 = 6;
+/// The key above Tab, whatever the keyboard layout prints on it.
+const SCAN_ABOVE_TAB: isize = 0x29;
 
 // Shared with the keyboard hook, which runs on its own thread so that slow work here can never
 // delay typing or a game.
@@ -58,7 +60,8 @@ struct Open {
     drawn: Option<Drawn>,
     /// The window that had focus before the switcher took it.
     came_from: HWND,
-    /// Where the mouse was at the start, until it moves far enough to count.
+    /// Where the mouse was when a key last moved the highlight, until it moves far enough to count.
+    /// Windows reports a move when the panel is redrawn under a still mouse.
     mouse_at_rest: Option<POINT>,
 }
 
@@ -240,8 +243,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_CANCEL => cancel(hwnd),
         WM_TIMER => on_tick(hwnd),
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            let repeat = lparam.0 >> 30 & 1 == 1;
-            on_overlay_key(hwnd, VIRTUAL_KEY(wparam.0 as u16), repeat);
+            let (scan, repeat) = (lparam.0 >> 16 & 0xFF, lparam.0 >> 30 & 1 == 1);
+            on_overlay_key(hwnd, VIRTUAL_KEY(wparam.0 as u16), scan, repeat);
         }
         WM_KEYUP | WM_SYSKEYUP if wparam.0 == VK_MENU.0 as usize => commit(hwnd),
         WM_KEYUP | WM_SYSKEYUP | WM_SYSCHAR => {}
@@ -266,9 +269,15 @@ fn on_tick(hwnd: HWND) {
     }
 }
 
+fn mouse_position() -> POINT {
+    let mut at = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut at) };
+    at
+}
+
 fn on_tab(hwnd: HWND, back: bool) {
     if OPEN.load(Relaxed) {
-        step(hwnd, if back { Move::Previous } else { Move::Next });
+        step(hwnd, if back { Move::PreviousApp } else { Move::NextApp });
     } else {
         open(hwnd, back);
         // A fast tap lets go of Alt before the overlay has focus, so its key up went elsewhere.
@@ -305,11 +314,10 @@ fn open(hwnd: HWND, back: bool) {
     let session = find_session(came_from);
     let Some(mut session) = session else { return };
     if back {
-        session.step(Move::Previous);
+        session.step(Move::PreviousApp);
     }
-    let mut mouse = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut mouse) };
-    SWITCHER.set(Some(Open { session, drawn: None, came_from, mouse_at_rest: Some(mouse) }));
+    let mouse_at_rest = Some(mouse_position());
+    SWITCHER.set(Some(Open { session, drawn: None, came_from, mouse_at_rest }));
     OPEN.store(true, Relaxed);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNA);
@@ -368,7 +376,10 @@ fn leave_to(hwnd: HWND, target: HWND) {
 }
 
 fn step(hwnd: HWND, by: Move) {
-    update(hwnd, |open| open.session.step(by));
+    update(hwnd, |open| {
+        open.session.step(by);
+        open.mouse_at_rest = Some(mouse_position());
+    });
 }
 
 /// Changes what is open and, if the panel is already on screen, redraws it.
@@ -419,7 +430,7 @@ fn repaint(hwnd: HWND) {
     }
 }
 
-fn on_overlay_key(hwnd: HWND, key: VIRTUAL_KEY, repeat: bool) {
+fn on_overlay_key(hwnd: HWND, key: VIRTUAL_KEY, scan: isize, repeat: bool) {
     match key {
         VK_RIGHT => step(hwnd, Move::NextApp),
         VK_LEFT => step(hwnd, Move::PreviousApp),
@@ -427,6 +438,9 @@ fn on_overlay_key(hwnd: HWND, key: VIRTUAL_KEY, repeat: bool) {
         VK_UP => step(hwnd, Move::PreviousWindow),
         // Holding the key must not close one window after another.
         VK_DELETE if !repeat => close_highlighted_window(hwnd),
+        _ if scan == SCAN_ABOVE_TAB => {
+            step(hwnd, if is_down(VK_SHIFT) { Move::PreviousWindow } else { Move::NextWindow });
+        }
         _ => {}
     }
 }
@@ -446,8 +460,7 @@ fn close_highlighted_window(hwnd: HWND) {
 }
 
 fn on_mouse_move(hwnd: HWND, at: POINT) {
-    let mut screen = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut screen) };
+    let screen = mouse_position();
     let changed = SWITCHER.with_borrow_mut(|switcher| {
         let open = switcher.as_mut()?;
         if let Some(rest) = open.mouse_at_rest {
@@ -576,7 +589,7 @@ mod tests {
                     let by = if counts[app] == 1 {
                         [Move::NextApp, Move::PreviousApp]
                     } else {
-                        [Move::Next, Move::Previous]
+                        [Move::NextWindow, Move::PreviousWindow]
                     };
                     let mut drawn = None;
                     let mut turn = by.into_iter().cycle();

@@ -578,8 +578,12 @@ mod tests {
         for (others, dpi) in [(3, 96), (3, 111), (3, 120), (3, 144), (3, 157), (3, 192), (40, 96)] {
             let mut session = session(others);
             let mut old: Option<Drawn> = None;
-            let steps =
-                [(Move::Next, 40), (Move::Previous, 40), (Move::NextApp, 6), (Move::PreviousApp, 6)];
+            let steps = [
+                (Move::NextWindow, 40),
+                (Move::PreviousWindow, 40),
+                (Move::NextApp, 6),
+                (Move::PreviousApp, 6),
+            ];
             for by in steps.into_iter().flat_map(|(by, times)| vec![by; times]) {
                 session.step(by);
                 let plan = |old: Option<&Drawn>| {

@@ -27,12 +27,14 @@ Hold Alt, then:
 
 | Key | What it does |
 |---|---|
-| Tab, Shift+Tab | Next or previous window, going through every window of an app |
-| Right, Left | Next or previous app |
-| Down, Up | Next or previous window of the same app |
+| Tab, Shift+Tab | Next or previous app |
+| <kbd>&#96;</kbd>, Shift+<kbd>&#96;</kbd> | Next or previous window of the same app. This is the key above Tab. |
+| Arrow keys | Right and Left change the app, Down and Up change the window |
 | Delete | Close the highlighted window |
 | Esc | Go back to where you were |
 | Release Alt | Switch |
+
+Moving to an app highlights the window you used last in it.
 
 You can also point at an icon or a window in the list and click it.
 

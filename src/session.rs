@@ -14,7 +14,7 @@ pub struct App {
     pub info: Rc<AppInfo>,
     pub name: String,
     pub windows: Vec<Window>,
-    /// Index of the window used last, where a jump to this app lands.
+    /// Where a jump to this app lands: the window used last, or highlighted last if it had one.
     pub recent: usize,
 }
 
@@ -26,8 +26,6 @@ pub struct Selection {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Move {
-    Next,
-    Previous,
     NextApp,
     PreviousApp,
     NextWindow,
@@ -62,6 +60,8 @@ impl Session {
     }
 
     pub fn select_app(&mut self, app: usize) {
+        let left = self.selected;
+        self.apps[left.app].recent = left.window;
         self.selected = Selection { app, window: self.apps[app].recent };
     }
 
@@ -71,13 +71,9 @@ impl Session {
         let windows = self.apps[app].windows.len();
         let (next_app, previous_app) = ((app + 1) % apps, (app + apps - 1) % apps);
         match by {
-            Move::Next if window + 1 < windows => self.selected.window += 1,
-            Move::Next => self.selected = Selection { app: next_app, window: 0 },
-            Move::Previous if window > 0 => self.selected.window -= 1,
-            Move::Previous => {
-                let last = self.apps[previous_app].windows.len() - 1;
-                self.selected = Selection { app: previous_app, window: last };
-            }
+            // With no other app to go to, Tab still has to do something.
+            Move::NextApp if apps == 1 => self.step(Move::NextWindow),
+            Move::PreviousApp if apps == 1 => self.step(Move::PreviousWindow),
             Move::NextApp => self.select_app(next_app),
             Move::PreviousApp => self.select_app(previous_app),
             Move::NextWindow => self.selected.window = (window + 1) % windows,
@@ -95,7 +91,8 @@ impl Session {
             if self.apps.is_empty() {
                 return false;
             }
-            self.select_app(app.min(self.apps.len() - 1));
+            let app = app.min(self.apps.len() - 1);
+            self.selected = Selection { app, window: self.apps[app].recent };
         } else {
             let last = entry.windows.len() - 1;
             if entry.recent > window {
@@ -150,17 +147,27 @@ mod tests {
     }
 
     #[test]
-    fn tab_visits_every_window_and_wraps() {
-        let mut s = session(&[1], 0);
-        assert_eq!(walk(&mut s, Move::Next, 5), [10, 11, 12, 20, 1]);
-        assert_eq!(walk(&mut s, Move::Previous, 5), [20, 12, 11, 10, 1]);
+    fn app_moves_reach_every_window_when_there_is_one_app() {
+        let mut s = session(&[10], 0);
+        s.apps.retain(|app| app.windows.len() > 1);
+        s.selected = Selection { app: 0, window: 0 };
+        assert_eq!(walk(&mut s, Move::NextApp, 3), [11, 12, 10]);
+        assert_eq!(walk(&mut s, Move::PreviousApp, 3), [12, 11, 10]);
     }
 
     #[test]
-    fn app_jumps_skip_the_list_and_land_on_its_last_used_window() {
+    fn app_moves_skip_the_list_and_land_on_its_last_used_window() {
         let mut s = session(&[1], 0);
         assert_eq!(walk(&mut s, Move::NextApp, 3), [11, 20, 1]);
         assert_eq!(walk(&mut s, Move::PreviousApp, 3), [20, 11, 1]);
+    }
+
+    #[test]
+    fn going_back_to_an_app_undoes_leaving_it() {
+        let mut s = session(&[11, 12], 11);
+        assert_eq!(s.window().hwnd, 12);
+        assert_eq!(walk(&mut s, Move::NextApp, 1), [20]);
+        assert_eq!(walk(&mut s, Move::PreviousApp, 1), [12]);
     }
 
     #[test]

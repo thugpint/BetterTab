@@ -81,11 +81,14 @@ impl Session {
         }
     }
 
-    /// Drops the highlighted window. Returns false when nothing is left to show.
-    pub fn remove_selected(&mut self) -> bool {
+    /// Drops the `closed` windows of the highlighted app. Returns false when nothing is left to show.
+    pub fn remove(&mut self, closed: &[isize]) -> bool {
         let Selection { app, window } = self.selected;
         let entry = &mut self.apps[app];
-        entry.windows.remove(window);
+        let kept = |w: &Window| !closed.contains(&w.hwnd);
+        let kept_before = |index: usize| entry.windows[..index].iter().filter(|w| kept(w)).count();
+        let (window, recent) = (kept_before(window), kept_before(entry.recent));
+        entry.windows.retain(kept);
         if entry.windows.is_empty() {
             self.apps.remove(app);
             if self.apps.is_empty() {
@@ -95,10 +98,7 @@ impl Session {
             self.selected = Selection { app, window: self.apps[app].recent };
         } else {
             let last = entry.windows.len() - 1;
-            if entry.recent > window {
-                entry.recent -= 1;
-            }
-            entry.recent = entry.recent.min(last);
+            entry.recent = recent.min(last);
             self.selected.window = window.min(last);
         }
         true
@@ -181,9 +181,19 @@ mod tests {
     fn closing_keeps_the_highlight_nearby_until_nothing_is_left() {
         let mut s = session(&[12], 0);
         let mut seen = vec![];
-        while s.remove_selected() {
+        while s.remove(&[s.window().hwnd]) {
             seen.push(s.window().hwnd);
         }
         assert_eq!(seen, [11, 10, 20, 1]);
+    }
+
+    #[test]
+    fn closing_an_app_keeps_only_the_windows_that_refused() {
+        let mut s = session(&[12], 0);
+        assert!(s.remove(&[10, 12]));
+        assert_eq!(s.window().hwnd, 11);
+        assert!(s.remove(&[11]));
+        assert_eq!(s.window().hwnd, 20);
+        assert_eq!(s.apps.len(), 2);
     }
 }

@@ -30,7 +30,7 @@ use apps::{AppCache, AppInfo, switchable_windows};
 use session::{Move, Session};
 use settings::Settings;
 use tray::Command;
-use view::{Drawn, Layout};
+use view::{Drawn, Hit, Layout};
 
 /// Tab was pressed with Alt down. `wparam` is 1 when Shift was down too.
 const WM_TAB: u32 = WM_APP;
@@ -60,9 +60,13 @@ struct Open {
     drawn: Option<Drawn>,
     /// The window that had focus before the switcher took it.
     came_from: HWND,
+    /// Where the panel is. Kept because `came_from` may be closed from the panel.
+    monitor: HMONITOR,
     /// Where the mouse was when a key last moved the highlight, until it moves far enough to count.
     /// Windows reports a move when the panel is redrawn under a still mouse.
     mouse_at_rest: Option<POINT>,
+    /// What the mouse button went down on. A click counts only if it is let go there too.
+    pressed: Option<Hit>,
 }
 
 // Windows can call `window_proc` again from inside many API calls. No borrow of these is ever held
@@ -86,6 +90,9 @@ fn main() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
 
         let class = WNDCLASSW {
+            // The second click of a double-click then arrives as its own message, which nothing
+            // handles. Closing moves the next X under the mouse, and it must not close that too.
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: GetModuleHandleW(None)?.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -251,7 +258,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         // Something else took focus, such as a click outside the panel.
         WM_KILLFOCUS => drop(close(hwnd)),
         WM_MOUSEMOVE => on_mouse_move(hwnd, mouse()),
-        WM_LBUTTONUP => on_click(hwnd, mouse()),
+        WM_LBUTTONDOWN => on_press(hwnd, mouse()),
+        WM_LBUTTONUP => on_release(hwnd, mouse()),
         WM_TRAY if matches!(lparam.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => on_tray_click(hwnd),
         _ if msg == TASKBAR_CREATED.get() => tray::add(hwnd, WM_TRAY),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -264,9 +272,15 @@ fn on_tick(hwnd: HWND) {
     // focus, or the screen was locked, and the switcher must not stay open then.
     if !is_down(VK_MENU) {
         commit(hwnd);
-    } else if SWITCHER.with_borrow(|s| s.as_ref().is_some_and(|open| open.drawn.is_none())) {
+    } else if SWITCHER.with_borrow(|s| s.as_ref().is_some_and(is_stale)) {
         repaint(hwnd);
     }
+}
+
+/// Whether the panel is not drawn yet, or the mouse went on or off a close button since.
+fn is_stale(open: &Open) -> bool {
+    let now = |drawn: &Drawn| drawn.layout.hot(open.session.selected, mouse_position());
+    open.drawn.as_ref().is_none_or(|drawn| drawn.hot != now(drawn))
 }
 
 fn mouse_position() -> POINT {
@@ -304,7 +318,7 @@ fn find_session(current: HWND) -> Option<Session> {
 fn warm_up() {
     let current = unsafe { GetForegroundWindow() };
     if let Some(session) = find_session(current) {
-        let size = layout_for(&session, current, 0).icon_size();
+        let size = layout_for(&session, monitor_of(current), 0).icon_size();
         session.apps.iter().for_each(|app| drop(app.info.icon(size)));
     }
 }
@@ -316,8 +330,14 @@ fn open(hwnd: HWND, back: bool) {
     if back {
         session.step(Move::PreviousApp);
     }
-    let mouse_at_rest = Some(mouse_position());
-    SWITCHER.set(Some(Open { session, drawn: None, came_from, mouse_at_rest }));
+    SWITCHER.set(Some(Open {
+        session,
+        drawn: None,
+        came_from,
+        monitor: monitor_of(came_from),
+        mouse_at_rest: Some(mouse_position()),
+        pressed: None,
+    }));
     OPEN.store(true, Relaxed);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNA);
@@ -394,12 +414,14 @@ fn update(hwnd: HWND, change: impl FnOnce(&mut Open)) {
     }
 }
 
-/// Places the switcher on the monitor that `near` is on.
-fn layout_for(session: &Session, near: HWND, first_row: usize) -> Layout {
+fn monitor_of(hwnd: HWND) -> HMONITOR {
+    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) }
+}
+
+fn layout_for(session: &Session, handle: HMONITOR, first_row: usize) -> Layout {
     let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let (mut dpi, mut dpi_y) = (96, 96);
     unsafe {
-        let handle = MonitorFromWindow(near, MONITOR_DEFAULTTOPRIMARY);
         let _ = GetMonitorInfoW(handle, &mut monitor);
         let _ = GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
     }
@@ -409,17 +431,18 @@ fn layout_for(session: &Session, near: HWND, first_row: usize) -> Layout {
 
 fn repaint(hwnd: HWND) {
     let planned = SWITCHER.with_borrow(|switcher| {
-        let Open { session, drawn, came_from, .. } = switcher.as_ref()?;
+        let Open { session, drawn, monitor, .. } = switcher.as_ref()?;
         let first_row = drawn.as_ref().map_or(0, |old| old.layout.first_row(session.selected.app));
         let apps: Vec<Rc<AppInfo>> = session.apps.iter().map(|app| app.info.clone()).collect();
-        Some((layout_for(session, *came_from, first_row), apps))
+        Some((layout_for(session, *monitor, first_row), apps))
     });
     let Some((new, apps)) = planned else { return };
     apps.iter().for_each(|app| drop(app.icon(new.icon_size())));
 
     let spoken = SWITCHER.with_borrow_mut(|switcher| {
         let Open { session, drawn, .. } = switcher.as_mut()?;
-        *drawn = Some(view::paint(hwnd, session, new, drawn.take()).ok()?);
+        let hot = new.hot(session.selected, mouse_position());
+        *drawn = Some(view::paint(hwnd, session, new, hot, drawn.take()).ok()?);
         Some(view::spoken(session))
     });
     if let Some(spoken) = spoken {
@@ -437,7 +460,7 @@ fn on_overlay_key(hwnd: HWND, key: VIRTUAL_KEY, scan: isize, repeat: bool) {
         VK_DOWN => step(hwnd, Move::NextWindow),
         VK_UP => step(hwnd, Move::PreviousWindow),
         // Holding the key must not close one window after another.
-        VK_DELETE if !repeat => close_highlighted_window(hwnd),
+        VK_DELETE if !repeat => close_highlighted(hwnd, false),
         _ if scan == SCAN_ABOVE_TAB => {
             step(hwnd, if is_down(VK_SHIFT) { Move::PreviousWindow } else { Move::NextWindow });
         }
@@ -445,17 +468,36 @@ fn on_overlay_key(hwnd: HWND, key: VIRTUAL_KEY, scan: isize, repeat: bool) {
     }
 }
 
-fn close_highlighted_window(hwnd: HWND) {
-    let target = SWITCHER.with_borrow(|s| s.as_ref().map(|open| open.session.window().hwnd));
-    let Some(target) = target.map(|t| HWND(t as _)) else { return };
+/// Asks the highlighted window, or every window of its app, to close.
+fn close_highlighted(hwnd: HWND, whole_app: bool) {
+    let targets = SWITCHER.with_borrow(|switcher| {
+        let session = &switcher.as_ref()?.session;
+        let app = &session.apps[session.selected.app];
+        Some(if whole_app {
+            app.windows.iter().map(|w| w.hwnd).collect()
+        } else {
+            vec![session.window().hwnd]
+        })
+    });
+    let Some(mut closing) = targets else { return };
     // Refused for a window running as administrator, which then stays in the list.
-    if unsafe { PostMessageW(Some(target), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_err() {
-        return;
-    }
+    closing.retain(|&target| unsafe {
+        let target = Some(HWND(target as _));
+        PostMessageW(target, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() || !IsWindow(target).as_bool()
+    });
     let mut any_left = true;
-    update(hwnd, |open| any_left = open.session.remove_selected());
+    update(hwnd, |open| any_left = open.session.remove(&closing));
     if !any_left {
         close(hwnd);
+    }
+}
+
+/// Moves the highlight to what the mouse is over.
+fn highlight(session: &mut Session, hit: Hit) {
+    match hit.window {
+        Some(window) => session.selected.window = window,
+        None if hit.app != session.selected.app => session.select_app(hit.app),
+        None => {}
     }
 }
 
@@ -471,32 +513,34 @@ fn on_mouse_move(hwnd: HWND, at: POINT) {
         }
         let hit = open.drawn.as_ref()?.layout.hit(at.x, at.y)?;
         let before = open.session.selected;
-        match hit.window {
-            Some(window) => open.session.selected.window = window,
-            None if hit.app != before.app => open.session.select_app(hit.app),
-            None => {}
-        }
-        (open.session.selected != before).then_some(())
+        highlight(&mut open.session, hit);
+        (open.session.selected != before || is_stale(open)).then_some(())
     });
     if changed.is_some() {
         repaint(hwnd);
     }
 }
 
-fn on_click(hwnd: HWND, at: POINT) {
+fn on_press(hwnd: HWND, at: POINT) {
     // The highlight may still be elsewhere if the mouse never moved, so point it at the click.
-    let hit = SWITCHER.with_borrow_mut(|switcher| {
-        let open = switcher.as_mut()?;
-        let hit = open.drawn.as_ref()?.layout.hit(at.x, at.y)?;
-        match hit.window {
-            Some(window) => open.session.selected.window = window,
-            None if hit.app != open.session.selected.app => open.session.select_app(hit.app),
-            None => {}
+    update(hwnd, |open| {
+        open.pressed = open.drawn.as_ref().and_then(|drawn| drawn.layout.hit(at.x, at.y));
+        if let Some(hit) = open.pressed {
+            highlight(&mut open.session, hit);
         }
-        Some(())
     });
-    if hit.is_some() {
-        commit(hwnd);
+}
+
+fn on_release(hwnd: HWND, at: POINT) {
+    let clicked = SWITCHER.with_borrow_mut(|switcher| {
+        let open = switcher.as_mut()?;
+        let pressed = open.pressed.take()?;
+        (open.drawn.as_ref()?.layout.hit(at.x, at.y) == Some(pressed)).then_some(pressed)
+    });
+    match clicked {
+        Some(hit) if hit.close => close_highlighted(hwnd, hit.window.is_none()),
+        Some(_) => commit(hwnd),
+        None => {}
     }
 }
 
@@ -583,7 +627,7 @@ mod tests {
                     session.apps.iter().for_each(|app| drop(app.info.icon(plan().icon_size())));
                     let kind = if counts[app] == 1 { "single" } else { "list" };
                     time(&format!("paint {dpi} dpi {kind}"), || {
-                        drop(view::paint(hwnd, &session, plan(), None).unwrap());
+                        drop(view::paint(hwnd, &session, plan(), None, None).unwrap());
                     });
                     // Between two icons with one window each, or two rows of the list.
                     let by = if counts[app] == 1 {
@@ -596,7 +640,7 @@ mod tests {
                     time(&format!("tab {dpi} dpi {kind}"), || {
                         session.step(turn.next().unwrap());
                         let layout = Layout::new(&counts, session.selected, 0, area, dpi);
-                        drawn = Some(view::paint(hwnd, &session, layout, drawn.take()).unwrap());
+                        drawn = Some(view::paint(hwnd, &session, layout, None, drawn.take()).unwrap());
                     });
                 }
             }

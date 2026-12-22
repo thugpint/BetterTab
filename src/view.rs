@@ -5,7 +5,7 @@ use std::{ffi::c_void, ptr, slice};
 
 use windows::{
     Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*},
-    core::{HSTRING, Result, w},
+    core::{HSTRING, PCWSTR, Result, w},
 };
 
 use crate::session::{Selection, Session};
@@ -17,6 +17,8 @@ const ACCENT: Rgb = 0x7FB0FF;
 const BADGE: Rgb = 0x3F6FD8;
 const TEXT: Rgb = 0xF4F6FA;
 const DIVIDER: Rgb = 0x3A404C;
+const FAINT: Rgb = 0x7D8698;
+const DANGER: Rgb = 0xC93C3C;
 
 // Sizes for a 100% scale monitor.
 const TILE_W: f32 = 112.0;
@@ -30,6 +32,10 @@ const LIST_GAP: f32 = 8.0;
 const LIST_PAD: f32 = 8.0;
 const ROW_H: f32 = 44.0;
 const SHADOW: f32 = 24.0;
+const CLOSE: f32 = 20.0;
+/// From a close button to the corner of its icon tile, and to the edges of its list row.
+const TILE_CLOSE_INSET: f32 = 3.0;
+const ROW_CLOSE_INSET: f32 = (ROW_H - CLOSE) / 2.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Rect {
@@ -70,6 +76,8 @@ impl Rect {
 pub struct Hit {
     pub app: usize,
     pub window: Option<usize>,
+    /// On the close button of that icon or window.
+    pub close: bool,
 }
 
 /// Positions in pixels, relative to the top left of the overlay window. Two equal layouts of one
@@ -186,9 +194,27 @@ impl Layout {
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         let on = |r: &Rect| r.contains(x as f32, y as f32);
         let row = self.list.as_ref().and_then(|l| {
-            l.rows.iter().position(on).map(|i| Hit { app: l.app, window: Some(l.first + i) })
+            let i = l.rows.iter().position(on)?;
+            let close = on(&self.close_button(l.rows[i], ROW_CLOSE_INSET));
+            Some(Hit { app: l.app, window: Some(l.first + i), close })
         });
-        row.or_else(|| self.tiles.iter().position(on).map(|app| Hit { app, window: None }))
+        row.or_else(|| {
+            let app = self.tiles.iter().position(on)?;
+            let close = on(&self.close_button(self.tiles[app], TILE_CLOSE_INSET));
+            Some(Hit { app, window: None, close })
+        })
+    }
+
+    /// The close button at `mouse`, in screen pixels, if it belongs to what is highlighted.
+    pub fn hot(&self, selected: Selection, mouse: POINT) -> Option<Hit> {
+        self.hit(mouse.x - self.origin.x, mouse.y - self.origin.y).filter(|hit| {
+            hit.close && hit.app == selected.app && hit.window.is_none_or(|w| w == selected.window)
+        })
+    }
+
+    fn close_button(&self, area: Rect, inset: f32) -> Rect {
+        let (size, inset) = ((CLOSE * self.scale).round(), (inset * self.scale).round());
+        Rect { x: area.x + area.w - inset - size, y: area.y + inset, w: size, h: size }
     }
 }
 
@@ -341,6 +367,7 @@ impl Surface {
         rect: Rect,
         font: HFONT,
         align: DRAW_TEXT_FORMAT,
+        color: Rgb,
     ) {
         let (w, h) = ((rect.w as i32).min(mask.width), (rect.h as i32).min(mask.height));
         let mut wide: Vec<u16> = text.encode_utf16().collect();
@@ -366,10 +393,19 @@ impl Surface {
             for (pixel, mask) in pixels[to..to + w as usize].iter_mut().zip(line) {
                 let alpha = mask >> 8 & 0xFF;
                 if alpha > 0 {
-                    *pixel = over(premultiply(TEXT, alpha), *pixel);
+                    *pixel = over(premultiply(color, alpha), *pixel);
                 }
             }
         }
+    }
+
+    fn close_button(&mut self, mask: &mut Surface, button: Rect, hot: bool, glyphs: &Font) {
+        if hot {
+            self.fill(button, button.w / 2.0, DANGER);
+        }
+        let color = if hot { TEXT } else { FAINT };
+        // The X that Windows draws on its own title bars.
+        self.text(mask, "\u{E8BB}", button, glyphs.0, DT_CENTER, color);
     }
 }
 
@@ -385,7 +421,7 @@ impl Drop for Surface {
 struct Font(HFONT);
 
 impl Font {
-    fn new(px: f32, weight: FONT_WEIGHT) -> Self {
+    fn new(face: PCWSTR, px: f32, weight: FONT_WEIGHT) -> Self {
         Self(unsafe {
             CreateFontW(
                 -px.round() as i32,
@@ -401,7 +437,7 @@ impl Font {
                 CLIP_DEFAULT_PRECIS,
                 ANTIALIASED_QUALITY,
                 0,
-                w!("Segoe UI"),
+                face,
             )
         })
     }
@@ -432,24 +468,39 @@ pub struct Drawn {
     pub layout: Layout,
     canvas: Surface,
     selected: Selection,
+    pub hot: Option<Hit>,
 }
 
-/// Shows `session` laid out by `layout`, reusing what is on screen where it still holds.
-pub fn paint(hwnd: HWND, session: &Session, layout: Layout, old: Option<Drawn>) -> Result<Drawn> {
-    let drawn = draw(session, layout, old)?;
+/// Shows `session` laid out by `layout`, reusing what is on screen where it still holds. `hot` is
+/// the close button under the mouse.
+pub fn paint(
+    hwnd: HWND,
+    session: &Session,
+    layout: Layout,
+    hot: Option<Hit>,
+    old: Option<Drawn>,
+) -> Result<Drawn> {
+    let drawn = draw(session, layout, hot, old)?;
     present(hwnd, Some(drawn.layout.origin), &drawn.canvas)?;
     Ok(drawn)
 }
 
-fn draw(session: &Session, layout: Layout, old: Option<Drawn>) -> Result<Drawn> {
+fn draw(session: &Session, layout: Layout, hot: Option<Hit>, old: Option<Drawn>) -> Result<Drawn> {
     let s = |v: f32| v * layout.scale;
     let new = session.selected;
     let old = old.filter(|old| old.layout == layout);
     let before = old.as_ref().map(|old| old.selected);
+    // Whether the mouse is on the close button of the highlighted icon, and of the highlighted row.
+    let hot_parts = |hot: Option<Hit>| {
+        (hot.is_some_and(|hit| hit.window.is_none()), hot.is_some_and(|hit| hit.window.is_some()))
+    };
+    let (hot_tile, hot_row) = hot_parts(hot);
+    let (was_hot_tile, was_hot_row) = hot_parts(old.as_ref().and_then(|old| old.hot));
     // The highlight goes last, because rounding can make neighbouring rows overlap by a pixel.
-    let changed = |all: usize, old: Option<usize>, new: usize| match old {
+    let changed = |all: usize, old: Option<usize>, new: usize, hot_changed: bool| match old {
         None => (0..all).filter(|&index| index != new).chain([new]).collect(),
-        Some(old) if old == new => vec![],
+        Some(old) if old == new && !hot_changed => vec![],
+        Some(old) if old == new => vec![new],
         Some(old) => vec![old, new],
     };
 
@@ -469,10 +520,12 @@ fn draw(session: &Session, layout: Layout, old: Option<Drawn>) -> Result<Drawn> 
     };
     let mask =
         &mut Surface::new(layout.panel.w.max(s(LIST_W)) as i32, s(ROW_H).max(s(FOOTER_H)) as i32)?;
-    let label = Font::new(s(14.0), FW_NORMAL);
-    let small = Font::new(s(11.5), FW_SEMIBOLD);
+    let label = Font::new(w!("Segoe UI"), s(14.0), FW_NORMAL);
+    let small = Font::new(w!("Segoe UI"), s(11.5), FW_SEMIBOLD);
+    let glyphs = Font::new(w!("Segoe Fluent Icons"), s(9.0), FW_NORMAL);
 
-    for index in changed(session.apps.len(), before.map(|b| b.app), new.app) {
+    let tiles = changed(session.apps.len(), before.map(|b| b.app), new.app, hot_tile != was_hot_tile);
+    for index in tiles {
         let (app, tile) = (&session.apps[index], layout.tiles[index]);
         canvas.wipe(tile);
         if index == new.app {
@@ -483,35 +536,40 @@ fn draw(session: &Session, layout: Layout, old: Option<Drawn>) -> Result<Drawn> 
         let (x, y) = ((tile.x + (tile.w - size as f32) / 2.0) as i32, (tile.y + s(14.0)) as i32);
         canvas.icon(x, y, size, &icon.pixels);
         let name = Rect { x: tile.x + s(6.0), y: tile.y + s(72.0), w: tile.w - s(12.0), h: s(26.0) };
-        canvas.text(mask, &app.name, name, label.0, DT_CENTER);
+        canvas.text(mask, &app.name, name, label.0, DT_CENTER, TEXT);
         if app.windows.len() > 1 {
             let d = s(21.0).round();
             let badge = Rect { x: (x + size) as f32 - d * 0.6, y: y as f32 - d * 0.35, w: d, h: d };
             canvas.fill(badge, d / 2.0, BADGE);
-            canvas.text(mask, &app.windows.len().to_string(), badge, small.0, DT_CENTER);
+            canvas.text(mask, &app.windows.len().to_string(), badge, small.0, DT_CENTER, TEXT);
         }
+        let close = layout.close_button(tile, TILE_CLOSE_INSET);
+        canvas.close_button(mask, close, hot_tile && index == new.app, &glyphs);
     }
     if let Some(footer) = layout.footer
         && before != Some(new)
     {
         // Stays clear of the line above and the panel's border below.
         canvas.wipe(Rect { y: footer.y + 2.0, h: footer.h - 4.0, ..footer });
-        canvas.text(mask, &session.window().title, footer, label.0, DT_CENTER);
+        canvas.text(mask, &session.window().title, footer, label.0, DT_CENTER, TEXT);
     }
     if let Some(list) = &layout.list {
         let row = |window: usize| window - list.first;
-        for index in changed(list.rows.len(), before.map(|b| row(b.window)), row(new.window)) {
+        let old_row = before.map(|b| row(b.window));
+        for index in changed(list.rows.len(), old_row, row(new.window), hot_row != was_hot_row) {
             let area = list.rows[index];
             canvas.wipe(area);
             if index == row(new.window) {
                 canvas.highlight(area, s(11.0), layout.scale);
             }
-            let line = Rect { x: area.x + s(16.0), w: area.w - s(32.0), ..area };
+            let line = Rect { x: area.x + s(16.0), w: area.w - s(60.0), ..area };
             let title = &session.apps[list.app].windows[list.first + index].title;
-            canvas.text(mask, title, line, label.0, DT_LEFT);
+            canvas.text(mask, title, line, label.0, DT_LEFT, TEXT);
+            let close = layout.close_button(area, ROW_CLOSE_INSET);
+            canvas.close_button(mask, close, hot_row && index == row(new.window), &glyphs);
         }
     }
-    Ok(Drawn { layout, canvas, selected: new })
+    Ok(Drawn { layout, canvas, selected: new, hot })
 }
 
 /// Replaces the overlay with one clear pixel, which also frees the copy Windows keeps.
@@ -575,28 +633,45 @@ mod tests {
     #[test]
     fn redrawing_only_the_changes_gives_the_same_picture() {
         // The odd scales make positions round differently from one row to the next.
-        for (others, dpi) in [(3, 96), (3, 111), (3, 120), (3, 144), (3, 157), (3, 192), (40, 96)] {
-            let mut session = session(others);
-            let mut old: Option<Drawn> = None;
-            let steps = [
-                (Move::NextWindow, 40),
-                (Move::PreviousWindow, 40),
-                (Move::NextApp, 6),
-                (Move::PreviousApp, 6),
-            ];
-            for by in steps.into_iter().flat_map(|(by, times)| vec![by; times]) {
-                session.step(by);
-                let plan = |old: Option<&Drawn>| {
-                    let counts: Vec<usize> = session.apps.iter().map(|a| a.windows.len()).collect();
-                    let first = old.map_or(0, |d| d.layout.first_row(session.selected.app));
-                    Layout::new(&counts, session.selected, first, AREA, dpi)
-                };
-                let mut fresh = draw(&session, plan(old.as_ref()), None).unwrap();
-                let layout = plan(old.as_ref());
-                let mut reused = draw(&session, layout, old).unwrap();
-                assert!(fresh.canvas.pixels() == reused.canvas.pixels(), "{dpi} {:?}", session.selected);
-                old = Some(reused);
+        let cases = [(3, 96), (3, 111), (3, 120), (3, 144), (3, 157), (3, 192), (40, 96)];
+        std::thread::scope(|scope| {
+            for (others, dpi) in cases {
+                scope.spawn(move || compare_redraws(others, dpi));
             }
+        });
+    }
+
+    fn compare_redraws(others: usize, dpi: u32) {
+        let mut session = session(others);
+        let mut old: Option<Drawn> = None;
+        let steps = [
+            (Move::NextWindow, 40),
+            (Move::PreviousWindow, 40),
+            (Move::NextApp, 6),
+            (Move::PreviousApp, 6),
+        ];
+        let steps = steps.into_iter().flat_map(|(by, times)| vec![by; times]);
+        // Every highlight is drawn with the mouse off, on and off its two close buttons.
+        for (by, hot) in steps.flat_map(|by| [(Some(by), 0), (None, 1), (None, 2), (None, 0)]) {
+            if let Some(by) = by {
+                session.step(by);
+            }
+            let Selection { app, window } = session.selected;
+            let hot = match hot {
+                0 => None,
+                1 => Some(Hit { app, window: None, close: true }),
+                _ => Some(Hit { app, window: Some(window), close: true }),
+            };
+            let plan = |old: Option<&Drawn>| {
+                let counts: Vec<usize> = session.apps.iter().map(|a| a.windows.len()).collect();
+                let first = old.map_or(0, |d| d.layout.first_row(session.selected.app));
+                Layout::new(&counts, session.selected, first, AREA, dpi)
+            };
+            let mut fresh = draw(&session, plan(old.as_ref()), hot, None).unwrap();
+            let layout = plan(old.as_ref());
+            let mut reused = draw(&session, layout, hot, old).unwrap();
+            assert!(fresh.canvas.pixels() == reused.canvas.pixels(), "{dpi} {:?}", session.selected);
+            old = Some(reused);
         }
     }
 
@@ -611,11 +686,28 @@ mod tests {
         let l = layout(&[1, 4, 1], 1, 0);
         let middle = |r: Rect| ((r.x + r.w / 2.0) as i32, (r.y + r.h / 2.0) as i32);
         let (x, y) = middle(l.tiles[2]);
-        assert_eq!(l.hit(x, y), Some(Hit { app: 2, window: None }));
+        assert_eq!(l.hit(x, y), Some(Hit { app: 2, window: None, close: false }));
         let (x, y) = middle(l.list.as_ref().unwrap().rows[3]);
-        assert_eq!(l.hit(x, y), Some(Hit { app: 1, window: Some(3) }));
+        assert_eq!(l.hit(x, y), Some(Hit { app: 1, window: Some(3), close: false }));
         assert_eq!(layout(&[1, 4, 1], 0, 0).hit(x, y), None);
         assert_eq!(l.hit(0, 0), None);
+    }
+
+    #[test]
+    fn a_close_button_lights_up_only_on_what_is_highlighted() {
+        let l = layout(&[1, 4, 1], 1, 2);
+        let on_screen = |r: Rect| POINT {
+            x: l.origin.x + (r.x + r.w / 2.0) as i32,
+            y: l.origin.y + (r.y + r.h / 2.0) as i32,
+        };
+        let hot = |r: Rect| l.hot(Selection { app: 1, window: 2 }, on_screen(r));
+        let tile = |app: usize| l.close_button(l.tiles[app], TILE_CLOSE_INSET);
+        let row = |i: usize| l.close_button(l.list.as_ref().unwrap().rows[i], ROW_CLOSE_INSET);
+        assert_eq!(hot(tile(1)), Some(Hit { app: 1, window: None, close: true }));
+        assert_eq!(hot(row(2)), Some(Hit { app: 1, window: Some(2), close: true }));
+        assert_eq!(hot(tile(0)), None);
+        assert_eq!(hot(row(1)), None);
+        assert_eq!(hot(l.tiles[1]), None);
     }
 
     #[test]

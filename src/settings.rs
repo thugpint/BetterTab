@@ -1,5 +1,5 @@
-//! Two small text files in %APPDATA%\BetterTab. `settings.ini` belongs to the user and is only
-//! created when they ask to edit it. `order.txt` is kept up to date by the app.
+//! One small text file, %APPDATA%\BetterTab\settings.ini. It belongs to the user and is only created
+//! when they ask to edit it.
 
 use std::{env, fs, io, path::PathBuf};
 
@@ -11,8 +11,6 @@ const TEMPLATE: &str = "\
 #
 # Show a different name under an icon:
 # name = WindowsTerminal.exe > Terminal
-#
-# Icons keep the order listed in order.txt, in this folder. Move a line to move an icon.
 ";
 
 fn file(name: &str) -> Option<PathBuf> {
@@ -26,15 +24,6 @@ fn write(name: &str, text: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// A file that does not exist yet reads as empty.
-fn read(name: &str) -> io::Result<String> {
-    match fs::read(file(name).ok_or(io::ErrorKind::NotFound)?) {
-        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_owned()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(error),
-    }
-}
-
 #[derive(Default)]
 pub struct Settings {
     hide: Vec<String>,
@@ -43,7 +32,8 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        Self::parse(&read("settings.ini").unwrap_or_default())
+        let bytes = file("settings.ini").and_then(|path| fs::read(path).ok()).unwrap_or_default();
+        Self::parse(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}'))
     }
 
     fn parse(text: &str) -> Self {
@@ -77,26 +67,6 @@ impl Settings {
             Some(path) => Ok(path),
             None => write("settings.ini", TEMPLATE),
         }
-    }
-}
-
-/// Sorts apps into their remembered places. An app seen for the first time goes to the end.
-pub fn sort_by_remembered_order<T>(apps: &mut [T], key: impl Fn(&T) -> &str) {
-    let saved = read("order.txt");
-    let lines = saved.as_deref().unwrap_or_default().lines();
-    let mut order: Vec<String> =
-        lines.map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
-    let known = order.len();
-    for app in apps.iter() {
-        if !order.iter().any(|entry| entry == key(app)) {
-            order.push(key(app).to_owned());
-        }
-    }
-    apps.sort_by_key(|app| order.iter().position(|entry| entry == key(app)));
-    // After a failed read, writing would replace the saved order with a new one.
-    if saved.is_ok() && order.len() > known {
-        // Without a writable profile the order still holds for this press, so carry on.
-        let _ = write("order.txt", &(order.join("\r\n") + "\r\n"));
     }
 }
 

@@ -1,12 +1,12 @@
 # BetterTab
 
-A calm Alt+Tab for Windows. It shows one icon per app, always in the same order, with no thumbnails.
+A calm Alt+Tab for Windows. It shows one icon per app, the last used first, with no thumbnails.
 
 ![BetterTab showing a row of eight app icons, with a list of four open folders under File Explorer](assets/screenshot.png)
 
-- Icons keep their order. You learn where an app is and stop searching for it.
+- Tap Alt+Tab to go back and forth between your last two windows, as in Windows.
 - An app with several windows shows a count, and a list opens under it.
-- A quick tap of Alt+Tab returns to the last window without drawing anything.
+- A quick tap switches without drawing anything.
 
 ## Install
 
@@ -50,13 +50,11 @@ hide = Razer Synapse
 name = WindowsTerminal.exe > Terminal
 ```
 
-`order.txt`, in the same folder, holds the icon order. Move a line to move an icon.
-
 ## What it can see
 
 BetterTab uses a Windows keyboard hook, because Windows reserves Alt+Tab and offers no other way to replace it. Windows calls the hook for every key press. The hook acts on Tab while Alt is down, and on Esc while the switcher is open. It passes every other key on and stores none of them. When it takes Tab it also sends one unassigned key code, so that the app you are leaving does not open its menu bar. The code is `on_key` in [src/main.rs](src/main.rs).
 
-BetterTab makes no network connections. It writes `settings.ini` and `order.txt` in `%APPDATA%\BetterTab`, and one registry value if you turn on **Start with Windows**.
+BetterTab makes no network connections. It writes `settings.ini` in `%APPDATA%\BetterTab`, and one registry value if you turn on **Start with Windows**.
 
 ## Limits
 

@@ -26,7 +26,7 @@ use windows::{
     core::{HSTRING, Result, w},
 };
 
-use apps::{AppCache, AppInfo, switchable_windows};
+use apps::{AppCache, AppInfo, newest_first, switchable_windows};
 use session::{Move, Session};
 use settings::Settings;
 use tray::Command;
@@ -303,13 +303,14 @@ fn on_tab(hwnd: HWND, back: bool) {
 
 /// Reads what is open right now. `None` when there is nothing to switch to.
 fn find_session(current: HWND) -> Option<Session> {
-    let windows = switchable_windows();
+    let mut windows = switchable_windows();
     let settings = Settings::load();
     // Windows that never had focus since startup still deserve a place, after the others.
     let mut recent = RECENT.with_borrow(Clone::clone);
     recent.extend(windows.iter().map(|w| w.0 as isize));
+    newest_first(&mut windows, &recent);
     let mut cache = CACHE.take();
-    let apps = cache.group(&windows, &recent, &settings);
+    let apps = cache.group(&windows, &settings);
     CACHE.set(cache);
     Session::new(apps, &recent, current.0 as isize)
 }

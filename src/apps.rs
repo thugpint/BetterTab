@@ -18,7 +18,7 @@ use windows::{
 
 use crate::{
     session::{App, Window},
-    settings::{Settings, sort_by_remembered_order},
+    settings::Settings,
     view::premultiply,
 };
 
@@ -238,6 +238,12 @@ pub fn switchable_windows() -> Vec<HWND> {
     found
 }
 
+/// Puts the windows used last in front. Ones missing from `recent` go last, in the order given.
+pub fn newest_first(windows: &mut [HWND], recent: &[isize]) {
+    let rank = |w: &HWND| recent.iter().position(|&hwnd| hwnd == w.0 as isize);
+    windows.sort_by_key(|w| rank(w).unwrap_or(usize::MAX));
+}
+
 #[derive(Default)]
 pub struct AppCache(HashMap<String, Rc<AppInfo>>);
 
@@ -253,8 +259,8 @@ impl AppCache {
             .clone()
     }
 
-    /// Groups windows into apps, each in its remembered place. `recent` is newest first.
-    pub fn group(&mut self, windows: &[HWND], recent: &[isize], settings: &Settings) -> Vec<App> {
+    /// Groups windows into apps. Both keep the order of `windows`, which is newest first.
+    pub fn group(&mut self, windows: &[HWND], settings: &Settings) -> Vec<App> {
         let mut apps: Vec<App> = Vec::new();
         for &hwnd in windows {
             let info = self.info(hwnd);
@@ -265,15 +271,6 @@ impl AppCache {
                 None => apps.push(App { info, name, windows: vec![window], recent: 0 }),
             }
         }
-        for app in &mut apps {
-            // A handle never changes while its window lives, so the list keeps its order.
-            app.windows.sort_by_key(|w| w.hwnd);
-            app.recent = recent
-                .iter()
-                .find_map(|&hwnd| app.windows.iter().position(|w| w.hwnd == hwnd))
-                .unwrap_or(0);
-        }
-        sort_by_remembered_order(&mut apps, |app| &app.info.key);
         apps
     }
 }
@@ -309,6 +306,18 @@ fn short_title(title: &str, app: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_used_last_come_first() {
+        let order = |recent: &[isize]| {
+            let mut windows = [1, 2, 3, 4].map(|n: isize| HWND(n as _));
+            newest_first(&mut windows, recent);
+            windows.map(|w| w.0 as isize)
+        };
+        assert_eq!(order(&[3, 99, 1]), [3, 1, 2, 4]);
+        assert_eq!(order(&[1, 3]), [1, 3, 2, 4]);
+        assert_eq!(order(&[]), [1, 2, 3, 4]);
+    }
 
     #[test]
     fn titles_lose_the_app_name_and_paths() {

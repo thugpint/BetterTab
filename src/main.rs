@@ -30,7 +30,7 @@ use apps::{AppCache, AppInfo, switchable_windows};
 use session::{Move, Session};
 use settings::Settings;
 use tray::Command;
-use view::Layout;
+use view::{Drawn, Layout};
 
 /// Tab was pressed with Alt down. `wparam` is 1 when Shift was down too.
 const WM_TAB: u32 = WM_APP;
@@ -55,7 +55,7 @@ static ESC_TAKEN: AtomicBool = AtomicBool::new(false);
 struct Open {
     session: Session,
     /// `None` until the panel is on screen.
-    layout: Option<Layout>,
+    drawn: Option<Drawn>,
     /// The window that had focus before the switcher took it.
     came_from: HWND,
     /// Where the mouse was at the start, until it moves far enough to count.
@@ -261,7 +261,7 @@ fn on_tick(hwnd: HWND) {
     // focus, or the screen was locked, and the switcher must not stay open then.
     if !is_down(VK_MENU) {
         commit(hwnd);
-    } else if SWITCHER.with_borrow(|s| s.as_ref().is_some_and(|open| open.layout.is_none())) {
+    } else if SWITCHER.with_borrow(|s| s.as_ref().is_some_and(|open| open.drawn.is_none())) {
         repaint(hwnd);
     }
 }
@@ -309,7 +309,7 @@ fn open(hwnd: HWND, back: bool) {
     }
     let mut mouse = POINT::default();
     let _ = unsafe { GetCursorPos(&mut mouse) };
-    SWITCHER.set(Some(Open { session, layout: None, came_from, mouse_at_rest: Some(mouse) }));
+    SWITCHER.set(Some(Open { session, drawn: None, came_from, mouse_at_rest: Some(mouse) }));
     OPEN.store(true, Relaxed);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNA);
@@ -376,7 +376,7 @@ fn update(hwnd: HWND, change: impl FnOnce(&mut Open)) {
     let visible = SWITCHER.with_borrow_mut(|switcher| {
         let Some(open) = switcher else { return false };
         change(open);
-        open.layout.is_some() && !open.session.apps.is_empty()
+        open.drawn.is_some() && !open.session.apps.is_empty()
     });
     if visible {
         repaint(hwnd);
@@ -398,8 +398,8 @@ fn layout_for(session: &Session, near: HWND, first_row: usize) -> Layout {
 
 fn repaint(hwnd: HWND) {
     let planned = SWITCHER.with_borrow(|switcher| {
-        let Open { session, layout, came_from, .. } = switcher.as_ref()?;
-        let first_row = layout.as_ref().map_or(0, |old| old.first_row(session.selected.app));
+        let Open { session, drawn, came_from, .. } = switcher.as_ref()?;
+        let first_row = drawn.as_ref().map_or(0, |old| old.layout.first_row(session.selected.app));
         let apps: Vec<Rc<AppInfo>> = session.apps.iter().map(|app| app.info.clone()).collect();
         Some((layout_for(session, *came_from, first_row), apps))
     });
@@ -407,9 +407,8 @@ fn repaint(hwnd: HWND) {
     apps.iter().for_each(|app| drop(app.icon(new.icon_size())));
 
     let spoken = SWITCHER.with_borrow_mut(|switcher| {
-        let Open { session, layout, .. } = switcher.as_mut()?;
-        view::paint(hwnd, session, &new).ok()?;
-        *layout = Some(new);
+        let Open { session, drawn, .. } = switcher.as_mut()?;
+        *drawn = Some(view::paint(hwnd, session, new, drawn.take()).ok()?);
         Some(view::spoken(session))
     });
     if let Some(spoken) = spoken {
@@ -457,7 +456,7 @@ fn on_mouse_move(hwnd: HWND, at: POINT) {
             }
             open.mouse_at_rest = None;
         }
-        let hit = open.layout.as_ref()?.hit(at.x, at.y)?;
+        let hit = open.drawn.as_ref()?.layout.hit(at.x, at.y)?;
         let before = open.session.selected;
         match hit.window {
             Some(window) => open.session.selected.window = window,
@@ -475,7 +474,7 @@ fn on_click(hwnd: HWND, at: POINT) {
     // The highlight may still be elsewhere if the mouse never moved, so point it at the click.
     let hit = SWITCHER.with_borrow_mut(|switcher| {
         let open = switcher.as_mut()?;
-        let hit = open.layout.as_ref()?.hit(at.x, at.y)?;
+        let hit = open.drawn.as_ref()?.layout.hit(at.x, at.y)?;
         match hit.window {
             Some(window) => open.session.selected.window = window,
             None if hit.app != open.session.selected.app => open.session.select_app(hit.app),
@@ -518,4 +517,77 @@ fn on_tray_click(hwnd: HWND) {
 
 fn complain(text: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("BetterTab"), MB_ICONWARNING) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn time(name: &str, mut work: impl FnMut()) {
+        let mut runs: Vec<_> = (0..100)
+            .map(|_| {
+                let start = Instant::now();
+                work();
+                start.elapsed()
+            })
+            .collect();
+        runs.sort();
+        println!("{name:<28} median {:>9.1?}  p95 {:>9.1?}", runs[50], runs[95]);
+    }
+
+    /// Times each part of a switch with the apps open right now, without showing anything.
+    #[test]
+    #[ignore = "a measurement, run with: cargo test --release timings -- --ignored --nocapture"]
+    fn timings() {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+            let hwnd =
+                CreateWindowExW(style, w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None)
+                    .unwrap();
+            let current = GetForegroundWindow();
+            let mut session = find_session(current).expect("needs an open window");
+            // Whatever is open, one app has a list, so that both kinds of panel get measured.
+            for n in 0..4 {
+                let title = format!("A window with a fairly ordinary title {n}");
+                session.apps[0].windows.push(session::Window { hwnd: n, title });
+            }
+            let counts: Vec<usize> = session.apps.iter().map(|app| app.windows.len()).collect();
+            println!("windows per app {counts:?}");
+
+            time("list windows", || drop(switchable_windows()));
+            time("read settings", || drop(Settings::load()));
+            time("whole session", || drop(find_session(current)));
+            for (dpi, right, bottom) in [(96, 1920, 1032), (144, 3840, 2088)] {
+                let area = RECT { left: 0, top: 0, right, bottom };
+                for app in [counts.iter().position(|&n| n == 1), counts.iter().position(|&n| n > 1)] {
+                    let Some(app) = app else { continue };
+                    session.select_app(app);
+                    let plan = || Layout::new(&counts, session.selected, 0, area, dpi);
+                    session.apps.iter().for_each(|app| drop(app.info.icon(plan().icon_size())));
+                    let kind = if counts[app] == 1 { "single" } else { "list" };
+                    time(&format!("paint {dpi} dpi {kind}"), || {
+                        drop(view::paint(hwnd, &session, plan(), None).unwrap());
+                    });
+                    // Between two icons with one window each, or two rows of the list.
+                    let by = if counts[app] == 1 {
+                        [Move::NextApp, Move::PreviousApp]
+                    } else {
+                        [Move::Next, Move::Previous]
+                    };
+                    let mut drawn = None;
+                    let mut turn = by.into_iter().cycle();
+                    time(&format!("tab {dpi} dpi {kind}"), || {
+                        session.step(turn.next().unwrap());
+                        let layout = Layout::new(&counts, session.selected, 0, area, dpi);
+                        drawn = Some(view::paint(hwnd, &session, layout, drawn.take()).unwrap());
+                    });
+                }
+            }
+            time("clear", || view::clear(hwnd).unwrap());
+        }
+    }
 }

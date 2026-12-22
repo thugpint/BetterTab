@@ -1,4 +1,5 @@
-//! Works out where everything goes and paints it. Nothing here outlives one repaint.
+//! Works out where everything goes and paints it. The pixels are kept only while the switcher is
+//! open, so that moving the highlight redraws two icons or rows and not the whole panel.
 
 use std::{ffi::c_void, ptr, slice};
 
@@ -47,11 +48,20 @@ impl Rect {
         Self { x: self.x + by, y: self.y + by, w: self.w - 2.0 * by, h: self.h - 2.0 * by }
     }
 
+    /// How far a point is past the straight part of each side, given corners of `radius`.
+    fn past_straight(&self, radius: f32, x: f32, y: f32) -> (f32, f32) {
+        (
+            (x - self.x - self.w / 2.0).abs() - self.w / 2.0 + radius,
+            (y - self.y - self.h / 2.0).abs() - self.h / 2.0 + radius,
+        )
+    }
+
     /// Distance from the edge of this rectangle with rounded corners, negative inside.
     fn distance(&self, radius: f32, x: f32, y: f32) -> f32 {
-        let dx = (x - self.x - self.w / 2.0).abs() - self.w / 2.0 + radius;
-        let dy = (y - self.y - self.h / 2.0).abs() - self.h / 2.0 + radius;
-        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
+        let (dx, dy) = self.past_straight(radius, x, y);
+        // `hypot` guards against overflow that pixel positions cannot cause, and is far slower.
+        let (out_x, out_y) = (dx.max(0.0), dy.max(0.0));
+        (out_x * out_x + out_y * out_y).sqrt() + dx.max(dy).min(0.0) - radius
     }
 }
 
@@ -62,8 +72,11 @@ pub struct Hit {
     pub window: Option<usize>,
 }
 
-/// Positions in pixels, relative to the top left of the overlay window.
+/// Positions in pixels, relative to the top left of the overlay window. Two equal layouts of one
+/// session differ on screen only in what is highlighted.
+#[derive(PartialEq)]
 pub struct Layout {
+    counts: Vec<usize>,
     origin: POINT,
     size: SIZE,
     scale: f32,
@@ -75,6 +88,7 @@ pub struct Layout {
     list: Option<List>,
 }
 
+#[derive(PartialEq)]
 struct List {
     app: usize,
     panel: Rect,
@@ -146,6 +160,7 @@ impl Layout {
 
         let bottom = list.as_ref().map_or(panel.y + panel.h, |l| l.panel.y + l.panel.h);
         Self {
+            counts: counts.to_vec(),
             origin: POINT {
                 x: area.left + (screen_x - margin) as i32,
                 y: area.top + (screen_y - margin) as i32,
@@ -177,8 +192,7 @@ impl Layout {
     }
 }
 
-/// A block of whole pixels. Empty when `right <= left` or `bottom <= top`.
-#[derive(Clone, Copy, Default)]
+/// A block of whole pixels.
 struct Span {
     left: i32,
     top: i32,
@@ -194,18 +208,6 @@ impl Span {
             top: (area.y.floor() as i32).max(0),
             right: ((area.x + area.w).ceil() as i32).min(surface.width),
             bottom: ((area.y + area.h).ceil() as i32).min(surface.height),
-        }
-    }
-
-    /// The pixels between the corners of a rounded rectangle, all fully covered by it.
-    fn inside(rect: Rect, radius: f32) -> Self {
-        let left = (rect.x + radius).ceil() as i32 + 1;
-        let top = rect.y.ceil() as i32 + 1;
-        Self {
-            left,
-            top,
-            right: ((rect.x + rect.w - radius).floor() as i32 - 1).max(left),
-            bottom: ((rect.y + rect.h).floor() as i32 - 1).max(top),
         }
     }
 }
@@ -246,45 +248,58 @@ impl Surface {
         unsafe { slice::from_raw_parts_mut(self.pixels, (self.width * self.height) as usize) }
     }
 
-    /// Blends `color` into `area`, except inside `hole`, by the `coverage` of each pixel center.
-    fn blend(&mut self, area: Rect, hole: Span, color: Rgb, coverage: impl Fn(f32, f32) -> f32) {
+    /// Blends a rounded rectangle in `color`. `coverage` turns the distance from its edge into
+    /// opacity, up to `reach` pixels outside, and must be constant from one pixel inside.
+    fn shape(&mut self, rect: Rect, radius: f32, reach: f32, color: Rgb, coverage: impl Fn(f32) -> f32) {
+        let area = Span::around(rect.inset(-reach), self);
+        let source = |x: i32, y: i32| {
+            let distance = rect.distance(radius, x as f32 + 0.5, y as f32 + 0.5);
+            premultiply(color, (coverage(distance).clamp(0.0, 1.0) * 255.0) as u32)
+        };
+        // Between the corners every pixel of a row is the same, so it is worked out once.
+        let left = ((rect.x + radius).ceil() as i32 + 1).clamp(area.left, area.right);
+        let right = ((rect.x + rect.w - radius).floor() as i32 - 1).clamp(left, area.right);
+        let mut sides: Vec<(i32, u32)> = Vec::new();
+        let mut middle = 0;
+        // The same goes for whole rows between the corners.
+        let mut reusable = false;
         let width = self.width;
-        let all = Span::around(area, self);
         let pixels = self.pixels();
-        for y in all.top..all.bottom {
-            let skip = if (hole.top..hole.bottom).contains(&y) { hole.left..hole.right } else { 0..0 };
-            let mut x = all.left;
-            while x < all.right {
-                if skip.contains(&x) {
-                    x = skip.end;
-                    continue;
-                }
-                let alpha = (coverage(x as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0) * 255.0) as u32;
-                if alpha > 0 {
-                    let pixel = &mut pixels[(y * width + x) as usize];
-                    *pixel = over(premultiply(color, alpha), *pixel);
-                }
-                x += 1;
+        for y in area.top..area.bottom {
+            let straight = rect.past_straight(radius, 0.0, y as f32 + 0.5).1 <= -1.0;
+            if !(straight && reusable) {
+                sides.clear();
+                let columns = (area.left..left).chain(right..area.right);
+                sides.extend(columns.map(|x| (x, source(x, y))).filter(|(_, pixel)| pixel >> 24 > 0));
+                middle = if left < right { source((left + right) / 2, y) } else { 0 };
+                reusable = straight;
+            }
+            let start = (y * width) as usize;
+            let row = &mut pixels[start..start + width as usize];
+            for &(x, source) in &sides {
+                row[x as usize] = over(source, row[x as usize]);
+            }
+            let run = &mut row[left as usize..right as usize];
+            match middle >> 24 {
+                0 => {}
+                255 => run.fill(middle),
+                _ => run.iter_mut().for_each(|pixel| *pixel = over(middle, *pixel)),
             }
         }
     }
 
-    /// Only the edges need the rounded corner math, so the flat middle is written directly.
     fn fill(&mut self, rect: Rect, radius: f32, color: Rgb) {
-        let middle = Span::inside(rect, radius);
-        self.blend(rect, middle, color, |x, y| 0.5 - rect.distance(radius, x, y));
-        let width = self.width;
-        let pixels = self.pixels();
-        for y in middle.top..middle.bottom {
-            let row = (y * width) as usize;
-            pixels[row + middle.left as usize..row + middle.right as usize].fill(0xFF << 24 | color);
-        }
+        self.shape(rect, radius, 0.0, color, |distance| 0.5 - distance);
     }
 
     fn panel(&mut self, rect: Rect, radius: f32, shadow: f32) {
-        self.blend(rect.inset(-shadow), Span::inside(rect, radius), 0, |x, y| {
-            let fade = 1.0 - rect.distance(radius, x, y).max(0.0) / shadow;
-            0.35 * fade.max(0.0).powi(2)
+        self.shape(rect, radius, shadow, 0, |distance| {
+            // The panel covers its own shadow.
+            if distance < -1.0 {
+                return 0.0;
+            }
+            let fade = (1.0 - distance.max(0.0) / shadow).max(0.0);
+            0.35 * fade * fade
         });
         self.fill(rect, radius, DIVIDER);
         self.fill(rect.inset(1.0), radius - 1.0, PANEL);
@@ -294,6 +309,17 @@ impl Surface {
         let border = (1.5 * scale).max(1.0);
         self.fill(rect, radius, ACCENT);
         self.fill(rect.inset(border), radius - border, HIGHLIGHT);
+    }
+
+    /// Takes `area`, which must be on the flat part of a panel, back to the bare panel.
+    fn wipe(&mut self, area: Rect) {
+        let area = Span::around(area, self);
+        let width = self.width;
+        let pixels = self.pixels();
+        for y in area.top..area.bottom {
+            let row = (y * width) as usize;
+            pixels[row + area.left as usize..row + area.right as usize].fill(0xFF << 24 | PANEL);
+        }
     }
 
     fn icon(&mut self, x: i32, y: i32, size: i32, icon: &[u32]) {
@@ -329,13 +355,21 @@ impl Surface {
             let _ = GdiFlush();
             SelectObject(mask.dc, old);
         }
-        let (left, top, mask_width) = (rect.x.floor(), rect.y.floor(), mask.width);
+        let (left, top) = (rect.x.floor() as i32, rect.y.floor() as i32);
+        let (width, mask_width) = (self.width, mask.width);
         let coverage = mask.pixels();
-        let area = Rect { x: left, y: top, w: w as f32, h: h as f32 };
-        self.blend(area, Span::default(), TEXT, |x, y| {
-            let index = (y - top) as i32 * mask_width + (x - left) as i32;
-            (coverage[index as usize] >> 8 & 0xFF) as f32 / 255.0
-        });
+        let pixels = self.pixels();
+        for y in 0..h {
+            let from = (y * mask_width) as usize;
+            let to = ((top + y) * width + left) as usize;
+            let line = &coverage[from..from + w as usize];
+            for (pixel, mask) in pixels[to..to + w as usize].iter_mut().zip(line) {
+                let alpha = mask >> 8 & 0xFF;
+                if alpha > 0 {
+                    *pixel = over(premultiply(TEXT, alpha), *pixel);
+                }
+            }
+        }
     }
 }
 
@@ -393,18 +427,57 @@ fn over(source: u32, target: u32) -> u32 {
     channel(24) | channel(16) | channel(8) | channel(0)
 }
 
-pub fn paint(hwnd: HWND, session: &Session, layout: &Layout) -> Result<()> {
+/// What is on screen now.
+pub struct Drawn {
+    pub layout: Layout,
+    canvas: Surface,
+    selected: Selection,
+}
+
+/// Shows `session` laid out by `layout`, reusing what is on screen where it still holds.
+pub fn paint(hwnd: HWND, session: &Session, layout: Layout, old: Option<Drawn>) -> Result<Drawn> {
+    let drawn = draw(session, layout, old)?;
+    present(hwnd, Some(drawn.layout.origin), &drawn.canvas)?;
+    Ok(drawn)
+}
+
+fn draw(session: &Session, layout: Layout, old: Option<Drawn>) -> Result<Drawn> {
     let s = |v: f32| v * layout.scale;
-    let mut canvas = Surface::new(layout.size.cx, layout.size.cy)?;
+    let new = session.selected;
+    let old = old.filter(|old| old.layout == layout);
+    let before = old.as_ref().map(|old| old.selected);
+    // The highlight goes last, because rounding can make neighbouring rows overlap by a pixel.
+    let changed = |all: usize, old: Option<usize>, new: usize| match old {
+        None => (0..all).filter(|&index| index != new).chain([new]).collect(),
+        Some(old) if old == new => vec![],
+        Some(old) => vec![old, new],
+    };
+
+    let mut canvas = match old {
+        Some(old) => old.canvas,
+        None => {
+            let mut canvas = Surface::new(layout.size.cx, layout.size.cy)?;
+            canvas.panel(layout.panel, s(20.0), s(SHADOW));
+            if let Some(footer) = layout.footer {
+                canvas.fill(Rect { y: footer.y.floor(), h: 1.0, ..footer }, 0.0, DIVIDER);
+            }
+            if let Some(list) = &layout.list {
+                canvas.panel(list.panel, s(16.0), s(SHADOW));
+            }
+            canvas
+        }
+    };
     let mask =
         &mut Surface::new(layout.panel.w.max(s(LIST_W)) as i32, s(ROW_H).max(s(FOOTER_H)) as i32)?;
     let label = Font::new(s(14.0), FW_NORMAL);
     let small = Font::new(s(11.5), FW_SEMIBOLD);
 
-    canvas.panel(layout.panel, s(20.0), s(SHADOW));
-    let selected = session.selected;
-    canvas.highlight(layout.tiles[selected.app], s(14.0), layout.scale);
-    for (app, tile) in session.apps.iter().zip(&layout.tiles) {
+    for index in changed(session.apps.len(), before.map(|b| b.app), new.app) {
+        let (app, tile) = (&session.apps[index], layout.tiles[index]);
+        canvas.wipe(tile);
+        if index == new.app {
+            canvas.highlight(tile, s(14.0), layout.scale);
+        }
         let size = layout.icon_size();
         let icon = app.info.icon(size);
         let (x, y) = ((tile.x + (tile.w - size as f32) / 2.0) as i32, (tile.y + s(14.0)) as i32);
@@ -418,22 +491,27 @@ pub fn paint(hwnd: HWND, session: &Session, layout: &Layout) -> Result<()> {
             canvas.text(mask, &app.windows.len().to_string(), badge, small.0, DT_CENTER);
         }
     }
-    if let Some(footer) = layout.footer {
-        canvas.fill(Rect { y: footer.y.floor(), h: 1.0, ..footer }, 0.0, DIVIDER);
+    if let Some(footer) = layout.footer
+        && before != Some(new)
+    {
+        // Stays clear of the line above and the panel's border below.
+        canvas.wipe(Rect { y: footer.y + 2.0, h: footer.h - 4.0, ..footer });
         canvas.text(mask, &session.window().title, footer, label.0, DT_CENTER);
     }
     if let Some(list) = &layout.list {
-        canvas.panel(list.panel, s(16.0), s(SHADOW));
-        let windows = session.apps[list.app].windows.iter().enumerate().skip(list.first);
-        for ((index, window), row) in windows.zip(&list.rows) {
-            if index == selected.window {
-                canvas.highlight(*row, s(11.0), layout.scale);
+        let row = |window: usize| window - list.first;
+        for index in changed(list.rows.len(), before.map(|b| row(b.window)), row(new.window)) {
+            let area = list.rows[index];
+            canvas.wipe(area);
+            if index == row(new.window) {
+                canvas.highlight(area, s(11.0), layout.scale);
             }
-            let line = Rect { x: row.x + s(16.0), w: row.w - s(32.0), ..*row };
-            canvas.text(mask, &window.title, line, label.0, DT_LEFT);
+            let line = Rect { x: area.x + s(16.0), w: area.w - s(32.0), ..area };
+            let title = &session.apps[list.app].windows[list.first + index].title;
+            canvas.text(mask, title, line, label.0, DT_LEFT);
         }
     }
-    present(hwnd, Some(layout.origin), &canvas)
+    Ok(Drawn { layout, canvas, selected: new })
 }
 
 /// Replaces the overlay with one clear pixel, which also frees the copy Windows keeps.
@@ -474,7 +552,49 @@ pub fn spoken(session: &Session) -> HSTRING {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
+    use crate::session::{App, Move, Window};
+
+    /// An app with a long list among `others` that have one window each.
+    fn session(others: usize) -> Session {
+        let app = |name: &str, windows: isize| App {
+            info: Rc::default(),
+            name: name.to_owned(),
+            windows: (0..windows)
+                .map(|n| Window { hwnd: windows * 100 + n, title: format!("{name}, window {n}") })
+                .collect(),
+            recent: 0,
+        };
+        let mut apps: Vec<App> = (0..others).map(|_| app("Discord", 1)).collect();
+        apps.insert(1, app("Terminal", 30));
+        Session::new(apps, &[], 100).unwrap()
+    }
+
+    #[test]
+    fn redrawing_only_the_changes_gives_the_same_picture() {
+        // The odd scales make positions round differently from one row to the next.
+        for (others, dpi) in [(3, 96), (3, 111), (3, 120), (3, 144), (3, 157), (3, 192), (40, 96)] {
+            let mut session = session(others);
+            let mut old: Option<Drawn> = None;
+            let steps =
+                [(Move::Next, 40), (Move::Previous, 40), (Move::NextApp, 6), (Move::PreviousApp, 6)];
+            for by in steps.into_iter().flat_map(|(by, times)| vec![by; times]) {
+                session.step(by);
+                let plan = |old: Option<&Drawn>| {
+                    let counts: Vec<usize> = session.apps.iter().map(|a| a.windows.len()).collect();
+                    let first = old.map_or(0, |d| d.layout.first_row(session.selected.app));
+                    Layout::new(&counts, session.selected, first, AREA, dpi)
+                };
+                let mut fresh = draw(&session, plan(old.as_ref()), None).unwrap();
+                let layout = plan(old.as_ref());
+                let mut reused = draw(&session, layout, old).unwrap();
+                assert!(fresh.canvas.pixels() == reused.canvas.pixels(), "{dpi} {:?}", session.selected);
+                old = Some(reused);
+            }
+        }
+    }
 
     const AREA: RECT = RECT { left: 1920, top: -630, right: 1920 + 2560, bottom: -630 + 1400 };
 

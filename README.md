@@ -65,7 +65,9 @@ BetterTab makes no network connections. It writes `settings.ini` and `order.txt`
 
 ## Resource use
 
-Measured on one Windows 11 PC with 9 apps open: no measurable CPU use while idle, about 9 MB of private memory, and about 5 ms of CPU time for each Tab press. The `.exe` is under 300 KB.
+Measured on one Windows 11 PC with 6 to 9 apps open: no measurable CPU use while idle, about 10 MB of private memory, 1 to 3 ms to draw the panel, and under 0.5 ms to redraw it after a Tab press. The `.exe` is about 300 KB.
+
+To time it on your PC, run `cargo test --release timings -- --ignored --nocapture`.
 
 ## Build from source
 

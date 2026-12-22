@@ -1,9 +1,9 @@
 [package]
 name = "bettertab"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A calm Alt+Tab for Windows: one icon per app, always in the same order."
+description = "A calm Alt+Tab for Windows: one icon per app, the last used first."
 license = "MIT"
 publish = false
 
